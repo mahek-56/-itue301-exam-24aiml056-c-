@@ -217,7 +217,7 @@ cd backend
 npm run seed
 ```
 
-The seed script is idempotent and seeds 6 doctors (5 available, 1 unavailable), 6 linked doctor login accounts, 1 patient demo account, and 1 admin demo account.
+The seed script is idempotent and seeds 6 doctors (5 available, 1 unavailable), 6 linked doctor login accounts, 3 patient demo accounts, 1 admin demo account, and 9 realistic sample appointments across all statuses (`booked`, `checked-in`, `in-consultation`, `completed`, `cancelled`) and both visit types (`in-person`, `video`) for live demonstration.
 
 ---
 
@@ -227,7 +227,9 @@ All seeded development accounts default to the password set in `SEED_DEMO_PASSWO
 
 | Role | Email | Linked Doctor / Profile | Availability |
 |---|---|---|---|
-| Patient | `patient@medislot.demo` | Aarohi Verma | — |
+| Patient | `patient@medislot.demo` | Aarohi Verma (Primary demo patient, 5 appointments) | — |
+| Patient | `rohan.kapoor@medislot.demo` | Rohan Kapoor | — |
+| Patient | `kavya.nair@medislot.demo` | Kavya Nair | — |
 | Doctor | `aarav.shah@medislot.demo` | Dr. Aarav Shah (Cardiologist, ₹800) | Available |
 | Doctor | `meera.patel@medislot.demo` | Dr. Meera Patel (Dermatologist, ₹600) | Available |
 | Doctor | `riya.desai@medislot.demo` | Dr. Riya Desai (General Physician, ₹500) | Available |

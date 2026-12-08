@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
+  AlertCircle,
   Calendar,
   CheckCircle2,
   Clock,
+  Info,
   MapPin,
   Printer,
   Search,
@@ -22,10 +24,13 @@ import StatusBadge from "../components/StatusBadge";
 import LoadingSpinner from "../components/LoadingSpinner";
 import EmptyState from "../components/EmptyState";
 import {
-  ALLOWED_TIME_SLOTS,
   formatDateDDMMYYYY,
+  formatDoctorSchedule,
   formatINR,
-  getClinicTodayYMD
+  getClinicTodayYMD,
+  getClinicTomorrowYMD,
+  isPastDateIST,
+  isSlotExpiredIST
 } from "../utils/formatters";
 
 const STEPS = [
@@ -34,6 +39,9 @@ const STEPS = [
   { id: 3, label: "Visit Type" },
   { id: 4, label: "Confirm" }
 ];
+
+const EXPIRED_SLOT_WARNING =
+  "This time slot has expired. Please select another available slot.";
 
 export default function BookAppointmentPage() {
   const { user, logout } = useAuth();
@@ -50,23 +58,35 @@ export default function BookAppointmentPage() {
   const [specializationFilter, setSpecializationFilter] = useState("All");
   const [availableOnly, setAvailableOnly] = useState(false);
 
+  // Live clinic clock state (updated every 30s and on tab visibility restore)
+  const [currentTime, setCurrentTime] = useState(() => new Date());
+
   // Controlled booking inputs (do NOT store fee in separate state!)
   const [selectedDoctor, setSelectedDoctor] = useState(null);
-  const [selectedDate, setSelectedDate] = useState(getClinicTodayYMD());
+  const [selectedDate, setSelectedDate] = useState(() => getClinicTodayYMD());
   const [selectedTimeSlot, setSelectedTimeSlot] = useState("");
   const [visitType, setVisitType] = useState("in-person");
 
-  // Step & slot availability state
+  // Step & doctor-specific slot availability state (sourced from backend)
   const [currentStep, setCurrentStep] = useState(1);
+  const [doctorSlots, setDoctorSlots] = useState([]);
+  const [scheduleDisplay, setScheduleDisplay] = useState("");
+  const [doctorAvailabilityActive, setDoctorAvailabilityActive] = useState(true);
   const [bookedSlots, setBookedSlots] = useState([]);
   const [loadingSlots, setLoadingSlots] = useState(false);
+  const [slotError, setSlotError] = useState("");
+  const [slotNotice, setSlotNotice] = useState("");
+
+  // Request sequence ref to prevent stale API responses from overwriting newer selections
+  const slotRequestIdRef = useRef(0);
 
   // Submission & confirmation
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [confirmedAppointment, setConfirmedAppointment] = useState(null);
 
-  const minDate = getClinicTodayYMD();
+  const minDate = getClinicTodayYMD(currentTime);
+  const tomorrowDate = getClinicTomorrowYMD(currentTime);
 
   // Derive payable fee during render directly from selectedDoctor and visitType
   const payableFee = selectedDoctor
@@ -74,6 +94,46 @@ export default function BookAppointmentPage() {
       ? Math.round(selectedDoctor.consultationFee * 0.8)
       : selectedDoctor.consultationFee
     : 0;
+
+  // Derive slot states dynamically from the selected doctor's backend schedule,
+  // active bookings, doctor availability, and current IST time
+  const slotStates = useMemo(() => {
+    const bookedSet = new Set(bookedSlots);
+    return doctorSlots.map((slot) => {
+      const isBooked = bookedSet.has(slot);
+      const isExpired = !isBooked && isSlotExpiredIST(selectedDate, slot, currentTime);
+      const isAvailable = doctorAvailabilityActive && !isBooked && !isExpired;
+      return {
+        slot,
+        isBooked,
+        isExpired,
+        isAvailable
+      };
+    });
+  }, [doctorSlots, bookedSlots, selectedDate, currentTime, doctorAvailabilityActive]);
+
+  const availableSlotCount = useMemo(
+    () => slotStates.filter((item) => item.isAvailable).length,
+    [slotStates]
+  );
+
+  const hasAvailableSlot = availableSlotCount > 0;
+
+  const isSelectedSlotValid = useMemo(() => {
+    if (!selectedDoctor || !doctorAvailabilityActive || !selectedDate || !selectedTimeSlot) {
+      return false;
+    }
+    if (isPastDateIST(selectedDate, currentTime)) return false;
+    const match = slotStates.find((item) => item.slot === selectedTimeSlot);
+    return Boolean(match && match.isAvailable);
+  }, [
+    selectedDoctor,
+    doctorAvailabilityActive,
+    selectedDate,
+    selectedTimeSlot,
+    currentTime,
+    slotStates
+  ]);
 
   const fetchDoctors = useCallback(async () => {
     setLoadingDoctors(true);
@@ -88,6 +148,9 @@ export default function BookAppointmentPage() {
         const match = list.find((d) => d._id === preselectedId && d.isAvailable);
         if (match) {
           setSelectedDoctor(match);
+          setDoctorSlots(Array.isArray(match.availableSlots) ? match.availableSlots : []);
+          setScheduleDisplay(formatDoctorSchedule(match));
+          setDoctorAvailabilityActive(Boolean(match.isAvailable));
           setCurrentStep(2);
         }
       }
@@ -105,28 +168,159 @@ export default function BookAppointmentPage() {
     fetchDoctors();
   }, [fetchDoctors]);
 
-  const fetchOccupiedSlots = useCallback(async (doctorId, date) => {
+  const fetchDoctorSlotAvailability = useCallback(async (doctorId, date) => {
     if (!doctorId || !date) return;
+
+    const requestId = ++slotRequestIdRef.current;
     setLoadingSlots(true);
+    setSlotError("");
+
     try {
       const response = await api.get(`/doctors/${doctorId}/slots`, {
         params: { date }
       });
-      const occupied = response.data?.data?.bookedSlots || [];
+
+      // Discard stale responses if the patient switched doctor or date while loading
+      if (requestId !== slotRequestIdRef.current) return;
+
+      const payload = response.data?.data || {};
+      const configuredSlots = Array.isArray(payload.allSlots) ? payload.allSlots : [];
+      const occupied = Array.isArray(payload.bookedSlots) ? payload.bookedSlots : [];
+      const isDocAvail = payload.isAvailable !== false;
+
+      setDoctorSlots(configuredSlots);
+      setScheduleDisplay(payload.scheduleDisplay || "");
+      setDoctorAvailabilityActive(isDocAvail);
       setBookedSlots(occupied);
-      setSelectedTimeSlot((prev) => (occupied.includes(prev) ? "" : prev));
-    } catch {
+      setSelectedTimeSlot((prev) =>
+        !isDocAvail || occupied.includes(prev) || !configuredSlots.includes(prev)
+          ? ""
+          : prev
+      );
+    } catch (err) {
+      if (requestId !== slotRequestIdRef.current) return;
       setBookedSlots([]);
+      setSlotError(
+        err.response?.data?.message ||
+          "Unable to load slot availability for this doctor."
+      );
     } finally {
-      setLoadingSlots(false);
+      if (requestId === slotRequestIdRef.current) {
+        setLoadingSlots(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (selectedDoctor?._id && selectedDate) {
-      fetchOccupiedSlots(selectedDoctor._id, selectedDate);
+      fetchDoctorSlotAvailability(selectedDoctor._id, selectedDate);
     }
-  }, [selectedDoctor, selectedDate, fetchOccupiedSlots]);
+  }, [selectedDoctor, selectedDate, fetchDoctorSlotAvailability]);
+
+  // Refresh time-slot eligibility every 30 seconds and on browser tab focus
+  useEffect(() => {
+    const refreshTimeAndSlots = () => {
+      const now = new Date();
+      setCurrentTime(now);
+      if (selectedDoctor?._id && selectedDate && !confirmedAppointment) {
+        fetchDoctorSlotAvailability(selectedDoctor._id, selectedDate);
+      }
+    };
+
+    const intervalId = setInterval(() => {
+      setCurrentTime(new Date());
+    }, 30000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshTimeAndSlots();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [selectedDoctor, selectedDate, confirmedAppointment, fetchDoctorSlotAvailability]);
+
+  // Revalidate selected slot whenever time ticks, slots update, or selection changes
+  useEffect(() => {
+    if (!selectedTimeSlot || confirmedAppointment) return;
+
+    if (
+      !doctorAvailabilityActive ||
+      !doctorSlots.includes(selectedTimeSlot) ||
+      isPastDateIST(selectedDate, currentTime) ||
+      isSlotExpiredIST(selectedDate, selectedTimeSlot, currentTime)
+    ) {
+      const wasExpired =
+        isPastDateIST(selectedDate, currentTime) ||
+        isSlotExpiredIST(selectedDate, selectedTimeSlot, currentTime);
+
+      setSelectedTimeSlot("");
+      if (wasExpired) {
+        setSlotNotice(EXPIRED_SLOT_WARNING);
+      }
+      if (currentStep > 2) {
+        setCurrentStep(2);
+      }
+    }
+  }, [
+    selectedTimeSlot,
+    selectedDate,
+    currentTime,
+    currentStep,
+    confirmedAppointment,
+    doctorSlots,
+    doctorAvailabilityActive
+  ]);
+
+  const validateSelectedSlotNow = useCallback(() => {
+    const now = new Date();
+    setCurrentTime(now);
+
+    if (!doctorAvailabilityActive) {
+      setSelectedTimeSlot("");
+      setSlotNotice("This doctor is currently unavailable for appointments.");
+      if (currentStep > 2) setCurrentStep(2);
+      return false;
+    }
+
+    if (
+      !selectedDate ||
+      !selectedTimeSlot ||
+      !doctorSlots.includes(selectedTimeSlot) ||
+      isPastDateIST(selectedDate, now) ||
+      isSlotExpiredIST(selectedDate, selectedTimeSlot, now)
+    ) {
+      setSelectedTimeSlot("");
+      setSlotNotice(EXPIRED_SLOT_WARNING);
+      if (currentStep > 2) {
+        setCurrentStep(2);
+      }
+      return false;
+    }
+
+    if (bookedSlots.includes(selectedTimeSlot)) {
+      setSelectedTimeSlot("");
+      setSlotNotice("This time slot was just booked. Please select another slot.");
+      if (currentStep > 2) {
+        setCurrentStep(2);
+      }
+      return false;
+    }
+
+    return true;
+  }, [
+    selectedDate,
+    selectedTimeSlot,
+    doctorSlots,
+    bookedSlots,
+    doctorAvailabilityActive,
+    currentStep
+  ]);
 
   const specializations = useMemo(() => {
     const unique = Array.from(new Set(doctors.map((d) => d.specialization)));
@@ -148,15 +342,76 @@ export default function BookAppointmentPage() {
 
   const handleSelectDoctor = (doctor) => {
     if (!doctor.isAvailable) return;
+    setCurrentTime(new Date());
     setSelectedDoctor(doctor);
+    // Reset previous doctor's slots immediately before the fresh API response arrives
+    setDoctorSlots(Array.isArray(doctor.availableSlots) ? doctor.availableSlots : []);
+    setScheduleDisplay(formatDoctorSchedule(doctor));
+    setDoctorAvailabilityActive(Boolean(doctor.isAvailable));
+    setBookedSlots([]);
     setSelectedTimeSlot("");
+    setSlotError("");
+    setSlotNotice("");
     setSubmitError("");
     setCurrentStep(2);
   };
 
+  const handleDateChange = (nextDate) => {
+    const now = new Date();
+    setCurrentTime(now);
+    setBookedSlots([]);
+    setSelectedTimeSlot("");
+    setSlotError("");
+    setSlotNotice("");
+    setSubmitError("");
+
+    if (nextDate && isPastDateIST(nextDate, now)) {
+      const today = getClinicTodayYMD(now);
+      setSelectedDate(today);
+      setSlotNotice("Past dates cannot be selected. Showing today's schedule.");
+      return;
+    }
+
+    setSelectedDate(nextDate);
+  };
+
+  const handleCheckTomorrowsSlots = () => {
+    const now = new Date();
+    setCurrentTime(now);
+    const nextDay = getClinicTomorrowYMD(now);
+    setBookedSlots([]);
+    setSelectedDate(nextDay);
+    setSelectedTimeSlot("");
+    setSlotError("");
+    setSlotNotice("");
+    setSubmitError("");
+  };
+
+  const handleStepNavigation = (targetStep) => {
+    if (targetStep === 1) {
+      setCurrentStep(1);
+      return;
+    }
+    if (targetStep === 2 && selectedDoctor) {
+      setCurrentTime(new Date());
+      setCurrentStep(2);
+      return;
+    }
+    if ((targetStep === 3 || targetStep === 4) && selectedDoctor) {
+      if (!validateSelectedSlotNow()) {
+        showToast(EXPIRED_SLOT_WARNING, "error");
+        return;
+      }
+      setCurrentStep(targetStep);
+    }
+  };
+
   const handleBookingSubmit = async () => {
-    if (!selectedDoctor || !selectedDate || !selectedTimeSlot) {
-      setSubmitError("Please complete doctor, date, and time slot selection.");
+    if (!selectedDoctor) return;
+
+    if (!validateSelectedSlotNow()) {
+      setSubmitError(EXPIRED_SLOT_WARNING);
+      showToast(EXPIRED_SLOT_WARNING, "error");
       return;
     }
 
@@ -187,9 +442,9 @@ export default function BookAppointmentPage() {
         "Could not complete booking. Please try again.";
       setSubmitError(message);
       showToast(message, "error");
-      // Refresh occupied slots in case of 409 conflict
-      if (err.response?.status === 409) {
-        fetchOccupiedSlots(selectedDoctor._id, selectedDate);
+      if (err.response?.status === 409 || err.response?.status === 400) {
+        setCurrentTime(new Date());
+        fetchDoctorSlotAvailability(selectedDoctor._id, selectedDate);
       }
     } finally {
       setSubmitting(false);
@@ -197,10 +452,17 @@ export default function BookAppointmentPage() {
   };
 
   const handleBookAnother = () => {
+    const now = new Date();
+    setCurrentTime(now);
     setConfirmedAppointment(null);
     setSelectedDoctor(null);
-    setSelectedDate(getClinicTodayYMD());
+    setDoctorSlots([]);
+    setScheduleDisplay("");
+    setBookedSlots([]);
+    setSelectedDate(getClinicTodayYMD(now));
     setSelectedTimeSlot("");
+    setSlotError("");
+    setSlotNotice("");
     setVisitType("in-person");
     setSubmitError("");
     setCurrentStep(1);
@@ -334,6 +596,9 @@ export default function BookAppointmentPage() {
     );
   }
 
+  const activeTimingText =
+    scheduleDisplay || formatDoctorSchedule(selectedDoctor);
+
   return (
     <AppLayout>
       <div className="space-y-6">
@@ -361,15 +626,15 @@ export default function BookAppointmentPage() {
             const canClick =
               step.id === 1 ||
               (step.id === 2 && Boolean(selectedDoctor)) ||
-              (step.id === 3 && Boolean(selectedDoctor && selectedDate && selectedTimeSlot)) ||
-              (step.id === 4 && Boolean(selectedDoctor && selectedDate && selectedTimeSlot));
+              (step.id === 3 && Boolean(selectedDoctor && isSelectedSlotValid)) ||
+              (step.id === 4 && Boolean(selectedDoctor && isSelectedSlotValid));
 
             return (
               <button
                 key={step.id}
                 type="button"
                 disabled={!canClick}
-                onClick={() => canClick && setCurrentStep(step.id)}
+                onClick={() => canClick && handleStepNavigation(step.id)}
                 className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-semibold transition-colors ${
                   isActive
                     ? "bg-primary text-white"
@@ -486,7 +751,14 @@ export default function BookAppointmentPage() {
                   Choose Date &amp; Time Slot
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Booking with {selectedDoctor.name} ({selectedDoctor.specialization})
+                  Booking with{" "}
+                  <span className="font-semibold text-navy dark:text-slate-200">
+                    {selectedDoctor.name}
+                  </span>{" "}
+                  ({selectedDoctor.specialization}) • Consultation timings:{" "}
+                  <span className="font-semibold text-primary dark:text-mint">
+                    {activeTimingText}
+                  </span>
                 </p>
               </div>
               <button
@@ -497,6 +769,35 @@ export default function BookAppointmentPage() {
                 Change Doctor
               </button>
             </div>
+
+            {slotNotice && (
+              <div
+                role="alert"
+                className="mt-4 flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{slotNotice}</span>
+              </div>
+            )}
+
+            {slotError && (
+              <div
+                role="alert"
+                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300"
+              >
+                <span>{slotError}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    fetchDoctorSlotAvailability(selectedDoctor._id, selectedDate)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              </div>
+            )}
 
             <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
               <div>
@@ -513,60 +814,121 @@ export default function BookAppointmentPage() {
                     type="date"
                     min={minDate}
                     value={selectedDate}
-                    onChange={(e) => {
-                      setSelectedDate(e.target.value);
-                      setSelectedTimeSlot("");
-                    }}
+                    onChange={(e) => handleDateChange(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 bg-white py-2.5 pl-10 pr-4 text-sm text-navy outline-none focus:border-primary dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                   />
                 </div>
                 <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                  Selected: {formatDateDDMMYYYY(selectedDate)}
+                  Selected: {formatDateDDMMYYYY(selectedDate)} (IST)
                 </p>
               </div>
 
               <div className="lg:col-span-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-navy dark:text-slate-200">
-                    Available Clinic Slots
+                    Doctor-Specific Time Slots
                   </span>
-                  {loadingSlots && (
-                    <span className="text-xs text-slate-500">
-                      Checking slot availability...
-                    </span>
-                  )}
-                </div>
-
-                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  {ALLOWED_TIME_SLOTS.map((slot) => {
-                    const isBooked = bookedSlots.includes(slot);
-                    const isSelected = selectedTimeSlot === slot;
-
-                    return (
-                      <button
-                        key={slot}
-                        type="button"
-                        disabled={isBooked || loadingSlots}
-                        onClick={() => setSelectedTimeSlot(slot)}
-                        className={`flex flex-col items-center justify-center rounded-xl border px-3 py-3 text-sm font-semibold transition-all ${
-                          isBooked
-                            ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400 line-through dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-500"
-                            : isSelected
-                            ? "border-primary bg-primary text-white shadow-sm"
-                            : "border-slate-200 bg-white text-navy hover:border-primary dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:hover:border-mint"
+                  <div className="flex items-center gap-2">
+                    {!loadingSlots && (
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                          availableSlotCount > 0
+                            ? "bg-teal-50 text-primary dark:bg-teal-950/60 dark:text-mint"
+                            : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
                         }`}
                       >
-                        <span className="flex items-center gap-1.5">
-                          <Clock className="h-3.5 w-3.5" />
-                          {slot}
-                        </span>
-                        <span className="mt-0.5 text-[10px] font-medium opacity-80">
-                          {isBooked ? "Booked" : isSelected ? "Selected" : "Open"}
-                        </span>
-                      </button>
-                    );
-                  })}
+                        {availableSlotCount} of {slotStates.length} slots available
+                      </span>
+                    )}
+                    {loadingSlots && (
+                      <span className="text-xs text-slate-500">
+                        Checking slot availability...
+                      </span>
+                    )}
+                  </div>
                 </div>
+
+                {!doctorAvailabilityActive && !loadingSlots ? (
+                  <div
+                    role="alert"
+                    className="mt-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300"
+                  >
+                    {selectedDoctor.name} is currently unavailable for appointments. Please select another doctor.
+                  </div>
+                ) : (
+                  <>
+                    <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      {slotStates.map(({ slot, isBooked, isExpired }) => {
+                        const isSelected =
+                          !isBooked && !isExpired && selectedTimeSlot === slot;
+                        const isDisabled = isBooked || isExpired || loadingSlots;
+
+                        const stateClasses = isBooked
+                          ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400 line-through dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-500"
+                          : isExpired
+                          ? "cursor-not-allowed border-slate-200 bg-slate-100/80 text-slate-400 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-500"
+                          : isSelected
+                          ? "border-primary bg-primary text-white shadow-sm"
+                          : "border-slate-200 bg-white text-navy hover:border-primary dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:hover:border-mint";
+
+                        const stateLabel = isBooked
+                          ? "Booked"
+                          : isExpired
+                          ? "Expired"
+                          : isSelected
+                          ? "Selected"
+                          : "Open";
+
+                        return (
+                          <button
+                            key={slot}
+                            type="button"
+                            disabled={isDisabled}
+                            onClick={() => {
+                              if (isDisabled) return;
+                              setSlotNotice("");
+                              setSelectedTimeSlot(slot);
+                            }}
+                            className={`flex flex-col items-center justify-center rounded-xl border px-3 py-3 text-sm font-semibold transition-all ${stateClasses}`}
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Clock className="h-3.5 w-3.5" />
+                              {slot}
+                            </span>
+                            <span className="mt-0.5 text-[10px] font-medium opacity-80">
+                              {stateLabel}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {!loadingSlots && !hasAvailableSlot && (
+                      <div
+                        role="status"
+                        className="mt-4 flex flex-col justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center dark:border-slate-700 dark:bg-slate-800/60"
+                      >
+                        <div className="flex items-start gap-2.5 text-sm text-slate-600 dark:text-slate-300">
+                          <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary dark:text-mint" />
+                          <span>
+                            {selectedDate === minDate
+                              ? "No appointment slots are available for this doctor today. Please select another date."
+                              : "No appointment slots are available for this doctor on the selected date. Please select another date."}
+                          </span>
+                        </div>
+                        {selectedDate !== tomorrowDate && (
+                          <button
+                            type="button"
+                            onClick={handleCheckTomorrowsSlots}
+                            className="shrink-0 rounded-xl bg-primary px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-800"
+                          >
+                            Check Tomorrow&apos;s Slots
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </div>
 
@@ -581,8 +943,8 @@ export default function BookAppointmentPage() {
               </button>
               <button
                 type="button"
-                disabled={!selectedDate || !selectedTimeSlot}
-                onClick={() => setCurrentStep(3)}
+                disabled={!isSelectedSlotValid}
+                onClick={() => handleStepNavigation(3)}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-primary-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Continue to Visit Type
@@ -666,7 +1028,7 @@ export default function BookAppointmentPage() {
             <div className="mt-6 flex justify-between border-t border-slate-200 pt-4 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => setCurrentStep(2)}
+                onClick={() => handleStepNavigation(2)}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 <ArrowLeft className="h-4 w-4" />
@@ -674,7 +1036,7 @@ export default function BookAppointmentPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setCurrentStep(4)}
+                onClick={() => handleStepNavigation(4)}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-primary-800"
               >
                 Review Booking Summary

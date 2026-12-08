@@ -19,7 +19,9 @@ import StatusBadge from "../components/StatusBadge";
 import LoadingSpinner from "../components/LoadingSpinner";
 import EmptyState from "../components/EmptyState";
 import {
+  ALLOWED_TIME_SLOTS,
   formatDateDDMMYYYY,
+  formatDoctorSchedule,
   formatINR,
   getClinicTodayYMD,
   getInitials
@@ -51,6 +53,9 @@ export default function DoctorPanel() {
   const [error, setError] = useState("");
   const [togglingAvailability, setTogglingAvailability] = useState(false);
   const [updatingAppointmentId, setUpdatingAppointmentId] = useState(null);
+  const [editingSlots, setEditingSlots] = useState(false);
+  const [draftSlots, setDraftSlots] = useState(ALLOWED_TIME_SLOTS);
+  const [savingSlots, setSavingSlots] = useState(false);
 
   const [activeTab, setActiveTab] = useState("all");
   const [statusFilter, setStatusFilter] = useState("All");
@@ -66,7 +71,14 @@ export default function DoctorPanel() {
         api.get("/doctors/me"),
         api.get("/appointments/doctor")
       ]);
-      setDoctorProfile(profileRes.data?.data || null);
+      const loadedDoctor = profileRes.data?.data || null;
+      setDoctorProfile(loadedDoctor);
+      setDraftSlots(
+        Array.isArray(loadedDoctor?.availableSlots) &&
+          loadedDoctor.availableSlots.length > 0
+          ? loadedDoctor.availableSlots
+          : ALLOWED_TIME_SLOTS
+      );
       setAppointments(apptRes.data?.data || []);
     } catch (err) {
       if (err.response?.status === 401) {
@@ -114,6 +126,46 @@ export default function DoctorPanel() {
       );
     } finally {
       setTogglingAvailability(false);
+    }
+  };
+
+  const handleToggleSlot = (slot) => {
+    setDraftSlots((prev) => {
+      if (prev.includes(slot)) {
+        if (prev.length === 1) {
+          showToast("At least one time slot must remain active.", "error");
+          return prev;
+        }
+        return prev.filter((s) => s !== slot);
+      }
+      return ALLOWED_TIME_SLOTS.filter((s) => s === slot || prev.includes(s));
+    });
+  };
+
+  const handleSaveSlotTimings = async () => {
+    if (!doctorProfile?._id || draftSlots.length === 0) return;
+    setSavingSlots(true);
+    try {
+      const response = await api.patch(`/doctors/${doctorProfile._id}`, {
+        availableSlots: draftSlots
+      });
+      const updated = response.data?.data;
+      setDoctorProfile(updated);
+      setDraftSlots(updated?.availableSlots || draftSlots);
+      setEditingSlots(false);
+      showToast("Clinic slot timings updated successfully.", "success");
+    } catch (err) {
+      if (err.response?.status === 401) {
+        logout();
+        navigate("/", { replace: true });
+        return;
+      }
+      showToast(
+        err.response?.data?.message || "Failed to update slot timings.",
+        "error"
+      );
+    } finally {
+      setSavingSlots(false);
     }
   };
 
@@ -243,11 +295,31 @@ export default function DoctorPanel() {
                     <span className="font-semibold text-navy dark:text-slate-200">
                       Consultation Fee: {formatINR(doctorProfile?.consultationFee)}
                     </span>
+                    <span>•</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="h-3.5 w-3.5 text-primary dark:text-mint" />
+                      {formatDoctorSchedule(doctorProfile)}
+                    </span>
                   </p>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftSlots(
+                      doctorProfile?.availableSlots?.length
+                        ? doctorProfile.availableSlots
+                        : ALLOWED_TIME_SLOTS
+                    );
+                    setEditingSlots((prev) => !prev);
+                  }}
+                  className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-navy transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:hover:bg-slate-700"
+                >
+                  <Clock className="h-4 w-4 text-primary dark:text-mint" />
+                  {editingSlots ? "Close Slot Editor" : "Manage Slot Timings"}
+                </button>
                 <button
                   type="button"
                   disabled={togglingAvailability}
@@ -267,6 +339,59 @@ export default function DoctorPanel() {
                 </button>
               </div>
             </section>
+
+            {editingSlots && (
+              <section className="rounded-2xl border border-teal-200 bg-white p-5 shadow-sm dark:border-teal-900 dark:bg-slate-900">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold text-navy dark:text-white">
+                      Configure Available Time Slots
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Select the clinic slots when patients can book appointments with you.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingSlots}
+                      onClick={() => setEditingSlots(false)}
+                      className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSlots}
+                      onClick={handleSaveSlotTimings}
+                      className="rounded-xl bg-primary px-4 py-2 text-xs font-semibold text-white hover:bg-primary-800 disabled:opacity-60"
+                    >
+                      {savingSlots ? "Saving..." : "Save Slot Timings"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {ALLOWED_TIME_SLOTS.map((slot) => {
+                    const active = draftSlots.includes(slot);
+                    return (
+                      <button
+                        key={slot}
+                        type="button"
+                        onClick={() => handleToggleSlot(slot)}
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                          active
+                            ? "border-primary bg-primary text-white"
+                            : "border-slate-200 bg-slate-50 text-slate-600 hover:border-primary dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        }`}
+                      >
+                        {slot}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
 
             {/* Daily Stats */}
             <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">

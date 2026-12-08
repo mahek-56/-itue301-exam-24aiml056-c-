@@ -1,6 +1,10 @@
 const mongoose = require("mongoose");
 const { ALLOWED_TIME_SLOTS, VISIT_TYPES } = require("../utils/constants");
-const { parseNormalizedUTCDate, isPastClinicDate } = require("../utils/dateUtils");
+const {
+  parseNormalizedUTCDate,
+  isPastClinicDate,
+  isPastOrCurrentClinicSlot
+} = require("../utils/dateUtils");
 
 const validateAppointment = (req, res, next) => {
   const { doctorId, date, timeSlot, visitType } = req.body || {};
@@ -20,17 +24,22 @@ const validateAppointment = (req, res, next) => {
     });
   }
 
-  if (isPastClinicDate(normalizedDate)) {
-    return res.status(400).json({
-      success: false,
-      message: "Appointment date cannot be in the past."
-    });
-  }
-
   if (!timeSlot || !ALLOWED_TIME_SLOTS.includes(timeSlot)) {
     return res.status(400).json({
       success: false,
       message: `Invalid time slot. Permitted slots are: ${ALLOWED_TIME_SLOTS.join(", ")}.`
+    });
+  }
+
+  const now = new Date();
+  if (
+    isPastClinicDate(normalizedDate, now) ||
+    isPastOrCurrentClinicSlot(normalizedDate, timeSlot, now)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message:
+        "Cannot book an appointment for a past time slot. Please select a future time slot."
     });
   }
 

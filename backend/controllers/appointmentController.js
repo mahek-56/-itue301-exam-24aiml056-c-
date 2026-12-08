@@ -3,6 +3,11 @@ const Appointment = require("../models/Appointment");
 const Doctor = require("../models/Doctor");
 const appointmentEvents = require("../events/appointmentEvents");
 const { ALLOWED_STATUS_TRANSITIONS } = require("../utils/constants");
+const {
+  isPastClinicDate,
+  isPastOrCurrentClinicSlot
+} = require("../utils/dateUtils");
+const { getDoctorPermittedSlots } = require("../utils/scheduleUtils");
 
 function generateAppointmentNumber() {
   const randomDigits = Math.floor(1000 + Math.random() * 9000);
@@ -33,6 +38,16 @@ const bookAppointment = async (req, res, next) => {
       });
     }
 
+    const doctorSlots = getDoctorPermittedSlots(doctor);
+
+    if (!doctorSlots.includes(timeSlot)) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "The selected time slot is outside this doctor's consultation hours."
+      });
+    }
+
     const existingBooking = await Appointment.findOne({
       doctorId,
       date,
@@ -53,6 +68,19 @@ const bookAppointment = async (req, res, next) => {
       visitType === "video"
         ? Math.round(doctor.consultationFee * 0.8)
         : doctor.consultationFee;
+
+    // Re-check against current server IST time immediately before saving
+    const now = new Date();
+    if (
+      isPastClinicDate(date, now) ||
+      isPastOrCurrentClinicSlot(date, timeSlot, now)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Cannot book an appointment for a past time slot. Please select a future time slot."
+      });
+    }
 
     const appointmentNo = generateAppointmentNumber();
 

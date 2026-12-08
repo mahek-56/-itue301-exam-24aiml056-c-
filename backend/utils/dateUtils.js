@@ -3,13 +3,13 @@ const CLINIC_TIMEZONE = "Asia/Kolkata";
 /**
  * Returns today's calendar date string (YYYY-MM-DD) in the clinic timezone (Asia/Kolkata).
  */
-function getClinicTodayDateString() {
+function getClinicTodayDateString(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: CLINIC_TIMEZONE,
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(new Date());
+  }).format(now);
 }
 
 /**
@@ -54,15 +54,48 @@ function parseNormalizedUTCDate(input) {
 /**
  * Checks whether a midnight-UTC Date is before today's calendar date in Asia/Kolkata.
  */
-function isPastClinicDate(utcDate) {
-  const todayStr = getClinicTodayDateString();
+function isPastClinicDate(utcDate, now = new Date()) {
+  const todayStr = getClinicTodayDateString(now);
   const todayUtc = parseNormalizedUTCDate(todayStr);
   return utcDate.getTime() < todayUtc.getTime();
+}
+
+/**
+ * Converts a midnight-UTC calendar date and HH:mm clinic timeSlot into an exact
+ * Date representing that instant in Asia/Kolkata (IST, UTC+05:30).
+ */
+function getClinicSlotStartDate(utcDate, timeSlot) {
+  if (!(utcDate instanceof Date) || Number.isNaN(utcDate.getTime())) {
+    return null;
+  }
+  if (typeof timeSlot !== "string" || !/^\d{2}:\d{2}$/.test(timeSlot)) {
+    return null;
+  }
+  const dateYMD = utcDate.toISOString().slice(0, 10);
+  const slotDate = new Date(`${dateYMD}T${timeSlot}:00+05:30`);
+  if (Number.isNaN(slotDate.getTime())) {
+    return null;
+  }
+  return slotDate;
+}
+
+/**
+ * Checks whether the combined clinic date and timeSlot (interpreted in Asia/Kolkata)
+ * is earlier than or equal to the current server time.
+ */
+function isPastOrCurrentClinicSlot(utcDate, timeSlot, now = new Date()) {
+  const slotStart = getClinicSlotStartDate(utcDate, timeSlot);
+  if (!slotStart) {
+    return true;
+  }
+  return slotStart.getTime() <= now.getTime();
 }
 
 module.exports = {
   CLINIC_TIMEZONE,
   getClinicTodayDateString,
   parseNormalizedUTCDate,
-  isPastClinicDate
+  isPastClinicDate,
+  getClinicSlotStartDate,
+  isPastOrCurrentClinicSlot
 };
